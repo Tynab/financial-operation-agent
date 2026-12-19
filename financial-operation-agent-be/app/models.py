@@ -84,6 +84,10 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(256))
     role: Mapped[str] = mapped_column(String(30), default=Role.operations.value)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Bumped on password change/reset and deactivation; tokens carrying an older value stop working.
+    token_version: Mapped[int] = mapped_column(Integer, default=0)
+    # Set when an admin creates or resets the account; the user must pick their own password first.
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -98,3 +102,16 @@ class AuditEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     case: Mapped[FinancialCase] = relationship(back_populates="audits")
+
+
+class UserAuditEvent(Base):
+    """Append-only trail of account changes (creation, role, activation, password resets)."""
+
+    __tablename__ = "user_audit_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    actor: Mapped[str] = mapped_column(String(160))
+    target_email: Mapped[str] = mapped_column(String(160), index=True)
+    event_type: Mapped[str] = mapped_column(String(60))
+    detail: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -1,6 +1,6 @@
 import pytest
 
-from app.config import DEV_JWT_SECRET, ConfigError, Settings
+from app.config import ConfigError, Settings
 
 STRONG = "x" * 40
 
@@ -26,12 +26,15 @@ def test_production_is_the_default_and_needs_a_secret():
         Settings.from_env()
 
 
-def test_production_rejects_short_or_dev_secret(monkeypatch):
+def test_production_rejects_short_secret(monkeypatch):
     monkeypatch.setenv("JWT_SECRET", "short")
     with pytest.raises(ConfigError, match="at least"):
         Settings.from_env()
-    monkeypatch.setenv("JWT_SECRET", DEV_JWT_SECRET)
-    with pytest.raises(ConfigError):
+
+
+def test_test_environment_is_not_treated_as_development(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    with pytest.raises(ConfigError, match="JWT_SECRET is required"):
         Settings.from_env()
 
 
@@ -41,6 +44,7 @@ def test_production_defaults_are_closed(monkeypatch):
     assert s.is_production
     assert s.seed_demo_data is False
     assert s.allow_registration is False
+    assert s.auto_migrate is False and s.enable_docs is False
 
 
 def test_production_refuses_demo_seed(monkeypatch):
@@ -61,8 +65,10 @@ def test_development_defaults(monkeypatch):
     monkeypatch.setenv("ENVIRONMENT", "development")
     s = Settings.from_env()
     assert not s.is_production
-    assert s.jwt_secret == DEV_JWT_SECRET
-    assert s.seed_demo_data and s.allow_registration
+    assert s.seed_demo_data and s.allow_registration and s.auto_migrate and s.enable_docs
+    # No shared secret in the repository: each development process gets its own random one.
+    assert len(s.jwt_secret) >= 32
+    assert Settings.from_env().jwt_secret != s.jwt_secret
 
 
 def test_cors_origins_are_parsed(monkeypatch):

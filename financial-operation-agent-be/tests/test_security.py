@@ -1,4 +1,5 @@
 import hashlib
+import threading
 from datetime import UTC, datetime, timedelta
 
 import jwt
@@ -27,8 +28,8 @@ def test_malformed_hash_is_rejected_not_crashing():
 
 
 def test_token_round_trip_and_tampering():
-    token = issue_token(7, "a@b.c", "admin", SECRET, 1)
-    assert decode_token(token, SECRET) == 7
+    token = issue_token(7, "a@b.c", "admin", 3, SECRET, 1)
+    assert decode_token(token, SECRET) == (7, 3)
     assert decode_token(token, "another-secret-" * 3) is None
     assert decode_token("not-a-token", SECRET) is None
 
@@ -44,12 +45,48 @@ def test_token_without_exp_is_rejected():
     assert decode_token(token, SECRET) is None
 
 
-def test_rate_limiter_blocks_and_resets():
+def test_limiter_blocks_pair_and_success_releases():
     limiter = LoginRateLimiter(max_attempts=2, window_seconds=60)
-    assert limiter.retry_after("ip", "a") == 0
-    limiter.record_failure("ip", "a")
-    limiter.record_failure("ip", "a")
-    assert limiter.retry_after("ip", "a") > 0
-    assert limiter.retry_after("ip", "other") == 0
-    limiter.reset("ip", "a")
-    assert limiter.retry_after("ip", "a") == 0
+    assert limiter.acquire("ip", "a") == 0
+    assert limiter.acquire("ip", "a") == 0
+    assert limiter.acquire("ip", "a") > 0
+    assert limiter.acquire("ip", "other") == 0
+    limiter.succeeded("ip", "a")
+    assert limiter.acquire("ip", "a") == 0
+
+
+def test_limiter_is_atomic_under_parallel_attempts():
+    limiter = LoginRateLimiter(max_attempts=5, window_seconds=60)
+    results: list[int] = []
+    barrier = threading.Barrier(40)
+
+    def attempt():
+        barrier.wait()
+        results.append(limiter.acquire("1.2.3.4", "victim@example.com"))
+
+    threads = [threading.Thread(target=attempt) for _ in range(40)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(0) == 5
+
+
+def test_limiter_caps_password_spraying_from_one_ip():
+    limiter = LoginRateLimiter(max_attempts=2, window_seconds=60, per_ip_factor=3)
+    allowed = sum(limiter.acquire("9.9.9.9", f"user{i}@example.com") == 0 for i in range(20))
+    assert allowed == 6
+    assert limiter.acquire("8.8.8.8", "user0@example.com") == 0
+
+
+def test_limiter_caps_one_email_across_many_ips():
+    limiter = LoginRateLimiter(max_attempts=2, window_seconds=60, per_email_factor=3)
+    allowed = sum(limiter.acquire(f"10.0.0.{i}", "target@example.com") == 0 for i in range(20))
+    assert allowed == 6
+
+
+def test_limiter_memory_is_bounded():
+    limiter = LoginRateLimiter(max_attempts=5, window_seconds=60, per_ip_factor=10_000, max_keys=100)
+    for i in range(1_000):
+        limiter.acquire("1.1.1.1", f"user{i}@example.com")
+    assert len(limiter._buckets) <= 103

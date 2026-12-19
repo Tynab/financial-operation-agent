@@ -17,7 +17,12 @@ def test_register_then_login(client):
         "/auth/register", json={"name": "  Mai Lan  ", "email": " Lan@Example.com ", "password": "longpassword"}
     )
     assert r.status_code == 201
-    assert r.json()["user"] == {"name": "Mai Lan", "email": "lan@example.com", "role": "operations"}
+    assert r.json()["user"] == {
+        "name": "Mai Lan",
+        "email": "lan@example.com",
+        "role": "operations",
+        "must_change_password": False,
+    }
     headers = login(client, "LAN@example.com", "longpassword")
     assert client.get("/auth/me", headers=headers).json()["email"] == "lan@example.com"
 
@@ -107,3 +112,24 @@ def test_legacy_hash_is_upgraded_on_login(client):
         stored = db.scalar(select(User.password_hash).where(User.email == "old@finops.local"))
     assert stored.startswith("pbkdf2_sha256$1000$")
     login(client, "old@finops.local", "OldPassword1")
+
+
+def test_docs_are_off_unless_enabled():
+    with fresh_client() as c:
+        assert c.get("/docs").status_code == 404
+        assert c.get("/openapi.json").status_code == 404
+    with fresh_client(enable_docs=True) as c:
+        assert c.get("/docs").status_code == 200
+
+
+def test_register_race_returns_conflict_not_500(client, monkeypatch):
+    # Without a pre-check, the unique index decides; a duplicate must still be a clean 409.
+    body = {"name": "Twin", "email": "twin@example.com", "password": "longpassword"}
+    assert client.post("/auth/register", json=body).status_code == 201
+    assert client.post("/auth/register", json=body).status_code == 409
+
+
+def test_registration_is_recorded_in_user_audit(client, as_admin):
+    client.post("/auth/register", json={"name": "Lan", "email": "lan2@example.com", "password": "longpassword"})
+    events = client.get("/users/audit", headers=as_admin).json()
+    assert events[0]["event_type"] == "user_registered" and events[0]["target_email"] == "lan2@example.com"

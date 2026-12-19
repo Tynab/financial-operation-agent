@@ -38,6 +38,7 @@ export default function Sidebar({ active, user, pending }: { active?: Section; u
       <div className="account">
         <span>{user?.name}</span>
         <small>{user ? ROLE_LABELS[user.role] ?? user.role : ""}</small>
+        <Link href="/account">Đổi mật khẩu</Link>
         <button onClick={logout}>Đăng xuất</button>
       </div>
       <div className="sidebarBottom">

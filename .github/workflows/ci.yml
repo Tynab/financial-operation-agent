@@ -30,6 +30,8 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: pytest
+      - name: Audit Python dependencies
+        run: pip install pip-audit && pip-audit -r requirements.txt
 
   backend-postgres:
     name: Backend on PostgreSQL
@@ -40,7 +42,7 @@ jobs:
         env:
           POSTGRES_USER: financial
           POSTGRES_PASSWORD: financial
-          POSTGRES_DB: financial_ops
+          POSTGRES_DB: financial_ops_test
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U financial" --health-interval 5s --health-timeout 3s --health-retries 10
@@ -48,7 +50,7 @@ jobs:
       run:
         working-directory: financial-operation-agent-be
     env:
-      TEST_DATABASE_URL: postgresql+psycopg://financial:financial@localhost:5432/financial_ops
+      TEST_DATABASE_URL: postgresql+psycopg://financial:financial@localhost:5432/financial_ops_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -75,6 +77,7 @@ jobs:
           cache: npm
           cache-dependency-path: financial-operation-agent-fe/package-lock.json
       - run: npm ci
+      - run: npm audit --omit=dev
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
@@ -99,11 +102,17 @@ jobs:
           approver=$(token approver@finops.local)
           id=$(curl -sf -X POST "$api/cases" -H "Authorization: Bearer $ops" -H 'Content-Type: application/json' \
             -d '{"case_type":"payment_dispute","customer_name":"CI Test","customer_ref":"CIF-1","amount":6000000,"description":"Smoke test from CI pipeline."}' | jq -r .id)
-          status=$(curl -sf -X POST "$api/cases/$id/analyse" -H "Authorization: Bearer $ops" | jq -r .status)
-          test "$status" = review_required
+          analysed=$(curl -sf -X POST "$api/cases/$id/analyse" -H "Authorization: Bearer $ops")
+          test "$(echo "$analysed" | jq -r .status)" = review_required
+          version=$(echo "$analysed" | jq -r .version)
           final=$(curl -sf -X POST "$api/cases/$id/decision" -H "Authorization: Bearer $approver" \
-            -H 'Content-Type: application/json' -d '{"decision":"approved"}' | jq -r .status)
+            -H 'Content-Type: application/json' -d "{\"decision\":\"approved\",\"version\":$version}" | jq -r .status)
           test "$final" = approved
+          # The stale version is refused now that the case has moved on.
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$api/cases/$id/decision" \
+            -H "Authorization: Bearer $approver" -H 'Content-Type: application/json' \
+            -d "{\"decision\":\"rejected\",\"version\":$version}")
+          test "$code" = 409
           curl -sf http://localhost:3000/login | grep -q "finops"
       - if: failure()
         run: docker compose logs

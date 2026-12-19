@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Case, SessionUser } from "./api";
 import { errorMessage } from "./api";
-import { canAnalyse, canCreateCase, decisionBlockReason, money } from "./cases";
+import { canAnalyse, canCreateCase, canRevealPii, decisionBlockReason, money } from "./cases";
 
 const base: Case = {
   id: 1,
@@ -16,6 +16,7 @@ const base: Case = {
   risk_score: 70,
   created_by: "ops@finops.local",
   analysed_by: "analyst@finops.local",
+  version: 3,
   created_at: "2026-12-19T00:00:00Z",
 };
 const user = (role: SessionUser["role"], email = `${role}@finops.local`): SessionUser => ({ name: role, email, role });
@@ -32,10 +33,18 @@ describe("case rules", () => {
     expect(decisionBlockReason(base, user("approver", "ops@finops.local"))).toMatch(/Tách bạch/);
   });
 
+  it("puts low-value reviewed cases in front of approvers too", () => {
+    expect(decisionBlockReason({ ...base, status: "in_review" }, user("approver"))).toBeNull();
+  });
+
+  it("sends escalated cases to an admin", () => {
+    expect(decisionBlockReason({ ...base, status: "escalated" }, user("approver"))).toMatch(/admin/);
+    expect(decisionBlockReason({ ...base, status: "escalated" }, user("admin"))).toBeNull();
+  });
+
   it("blocks decisions on new or decided cases", () => {
     expect(decisionBlockReason({ ...base, status: "new" }, user("approver"))).toMatch(/phân tích/);
     expect(decisionBlockReason({ ...base, status: "approved" }, user("approver"))).toMatch(/đã có quyết định/);
-    expect(decisionBlockReason({ ...base, status: "escalated" }, user("approver"))).toBeNull();
   });
 
   it("allows analysis only before a decision and for operational roles", () => {
@@ -45,11 +54,17 @@ describe("case rules", () => {
     expect(canCreateCase(user("compliance"))).toBe(false);
     expect(canCreateCase(user("analyst"))).toBe(true);
   });
+
+  it("limits unmasked data to approvers, compliance and admins", () => {
+    expect(canRevealPii(user("operations"))).toBe(false);
+    expect(canRevealPii(user("compliance"))).toBe(true);
+  });
 });
 
 describe("helpers", () => {
-  it("formats money and survives unknown currencies", () => {
+  it("formats money with the currency's own minor unit", () => {
     expect(money(2_850_000, "VND")).toContain("2.850.000");
+    expect(money(199.99, "USD")).toContain("199,99");
     expect(money(10, "XYZ1")).toContain("XYZ1");
   });
 

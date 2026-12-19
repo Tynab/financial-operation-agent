@@ -4,6 +4,7 @@ import os
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
 from app.config import Settings
 from app.main import DEMO_PASSWORD, create_app
@@ -12,6 +13,8 @@ from app.models import Base
 TEST_SECRET = "test-secret-that-is-long-enough-0123456789"
 # CI also runs the suite against PostgreSQL by setting TEST_DATABASE_URL.
 DATABASE_URL = os.getenv("TEST_DATABASE_URL", "sqlite://")
+if not DATABASE_URL.startswith("sqlite") and "test" not in DATABASE_URL.rsplit("/", 1)[-1]:
+    raise RuntimeError("TEST_DATABASE_URL must point at a database whose name contains 'test': tests drop every table")
 
 
 def make_settings(**overrides) -> Settings:
@@ -22,15 +25,22 @@ def make_settings(**overrides) -> Settings:
         seed_demo_data=True,
         allow_registration=True,
         password_hash_iterations=1_000,
+        auto_migrate=True,
     )
     values.update(overrides)
     return Settings(**values)
 
 
+def wipe(engine) -> None:
+    Base.metadata.drop_all(engine)
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE IF EXISTS alembic_version"))
+
+
 def fresh_client(**overrides) -> TestClient:
-    """A TestClient on an empty database (tables are dropped first, for PostgreSQL runs)."""
+    """A TestClient on an empty database, migrated to the latest schema when it starts."""
     app = create_app(make_settings(**overrides))
-    Base.metadata.drop_all(app.state.engine)
+    wipe(app.state.engine)
     return TestClient(app)
 
 
@@ -57,6 +67,11 @@ def as_ops(client):
 
 
 @pytest.fixture
+def as_analyst(client):
+    return login(client, "analyst@finops.local")
+
+
+@pytest.fixture
 def as_approver(client):
     return login(client, "approver@finops.local")
 
@@ -80,3 +95,15 @@ def new_case(client: TestClient, headers: dict, **overrides) -> dict:
     r = client.post("/cases", json=body, headers=headers)
     assert r.status_code == 201, r.text
     return r.json()
+
+
+def current_version(client: TestClient, case_id: int, headers: dict) -> int:
+    return client.get(f"/cases/{case_id}", headers=headers).json()["version"]
+
+
+def decide(client: TestClient, case_id: int, decision: str, headers: dict, note: str = "", version: int | None = None):
+    if version is None:
+        version = current_version(client, case_id, headers)
+    return client.post(
+        f"/cases/{case_id}/decision", json={"decision": decision, "note": note, "version": version}, headers=headers
+    )

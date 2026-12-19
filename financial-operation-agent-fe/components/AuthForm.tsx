@@ -33,7 +33,7 @@ export default function AuthForm({ mode }: { mode: "login" | "register" }) {
       const json = await r.json().catch(() => null);
       if (!r.ok) throw new Error(errorMessage(json, "Không thể xác thực"));
       saveSession(json.access_token, json.user);
-      router.push("/");
+      router.push(json.user?.must_change_password ? "/account" : "/");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Đã có lỗi xảy ra");
     } finally {

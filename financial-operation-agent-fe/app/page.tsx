@@ -11,12 +11,14 @@ import {
 } from "@heroicons/react/24/outline";
 import Sidebar from "../components/Sidebar";
 import Status from "../components/Status";
-import { apiFetch, type Case, type SessionUser } from "../lib/api";
+import { ApiError, apiFetch, type Case, type CasePii, type SessionUser } from "../lib/api";
 import {
   OPEN_STATUSES,
+  PENDING_STATUSES,
   STATUS_LABELS,
   TYPE_LABELS,
   canAnalyse,
+  canRevealPii,
   canCreateCase,
   decisionBlockReason,
   money,
@@ -38,7 +40,12 @@ export default function Home() {
         setCases(data);
         const params = new URLSearchParams(window.location.search);
         const wanted = Number(params.get("case"));
-        if (wanted) setSelected(data.find((c) => c.id === wanted) ?? null);
+        if (wanted) {
+          const found = data.find((c) => c.id === wanted);
+          if (found) setSelected(found);
+          // Not in the first page of results: load that one case directly.
+          else apiFetch<Case>(`/cases/${wanted}`).then(setSelected).catch(() => undefined);
+        }
         const created = params.get("created");
         if (created) setMessage({ text: `Đã tạo case ${created}.` });
       })
@@ -47,7 +54,7 @@ export default function Home() {
   }, [user]);
 
   const visible = useMemo(() => cases.filter((c) => filter === "all" || c.status === filter), [cases, filter]);
-  const count = (s: string) => cases.filter((c) => c.status === s).length;
+  const pending = cases.filter((c) => PENDING_STATUSES.includes(c.status)).length;
 
   const act = async (path: "analyse" | "decision", body?: object) => {
     if (!selected) return;
@@ -66,12 +73,20 @@ export default function Home() {
       });
     } catch (err) {
       setMessage({ text: err instanceof Error ? err.message : "Thao tác thất bại.", error: true });
+      // Someone else changed the case: show the current version instead of the stale one.
+      if (err instanceof ApiError && err.status === 409) {
+        const fresh = await apiFetch<Case>(`/cases/${selected.id}`).catch(() => null);
+        if (fresh) {
+          setSelected(fresh);
+          setCases((all) => all.map((c) => (c.id === fresh.id ? fresh : c)));
+        }
+      }
     }
   };
 
   return (
     <main>
-      <Sidebar active="workspace" user={user} pending={count("review_required")} />
+      <Sidebar active="workspace" user={user} pending={pending} />
       <section className="workspace">
         <header>
           <div>
@@ -98,7 +113,7 @@ export default function Home() {
             value={String(cases.filter((c) => OPEN_STATUSES.includes(c.status)).length)}
             note="Across operations"
           />
-          <Metric title="Approval queue" value={String(count("review_required"))} note="Requires human decision" warn />
+          <Metric title="Approval queue" value={String(pending)} note="Requires human decision" warn />
           <Metric title="High-risk cases" value={String(cases.filter((c) => c.risk_score >= 70).length)} note="Risk score ≥ 70" />
         </div>
         <div className="content">
@@ -199,7 +214,15 @@ function CaseDetail({
       setBusy(false);
     }
   };
-  const decide = (decision: string) => run("decision", { decision, note: note.trim() });
+  const decide = (decision: string) => run("decision", { decision, note: note.trim(), version: item.version });
+  const [pii, setPii] = useState<CasePii | null>(null);
+  const reveal = async () => {
+    try {
+      setPii(await apiFetch<CasePii>(`/cases/${item.id}/pii`));
+    } catch {
+      setPii(null);
+    }
+  };
   return (
     <>
       <div className="detailHead">
@@ -231,6 +254,27 @@ function CaseDetail({
           </p>
         </div>
       </div>
+      {canRevealPii(user) && (
+        <div className="piiPanel">
+          {pii ? (
+            <>
+              <p className="eyebrow">DỮ LIỆU GỐC · ĐÃ GHI AUDIT</p>
+              <p>
+                <strong>{pii.customer_name}</strong> · {pii.customer_ref}
+                {pii.transaction_id ? ` · ${pii.transaction_id}` : ""}
+              </p>
+              <p>{pii.description}</p>
+              <button className="linkButton" onClick={() => setPii(null)}>
+                Ẩn lại
+              </button>
+            </>
+          ) : (
+            <button className="linkButton" onClick={reveal}>
+              Xem dữ liệu khách hàng gốc (lần xem được ghi audit)
+            </button>
+          )}
+        </div>
+      )}
       <div className="guardrail">
         <ShieldCheckIcon />
         <div>
@@ -247,7 +291,7 @@ function CaseDetail({
       <div className="actions">
         {blocked && item.status !== "new" && <p className="blockedHint">{blocked}</p>}
         {canAnalyse(item, user) && (
-          <button className="secondary" disabled={busy} onClick={() => run("analyse")}>
+          <button className="secondary" disabled={busy} onClick={() => run("analyse", { version: item.version })}>
             <SparklesIcon />
             Run agent analysis
           </button>
@@ -260,6 +304,9 @@ function CaseDetail({
                 Escalate
               </button>
             )}
+            <button className="secondary" disabled={busy} onClick={() => decide("closed")}>
+              Close
+            </button>
             <button className="reject" disabled={busy} onClick={() => decide("rejected")}>
               Reject
             </button>

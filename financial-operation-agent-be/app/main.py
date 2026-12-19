@@ -1,40 +1,54 @@
 """Financial Case Operations API.
 
-Run with ``uvicorn app.main:create_app --factory`` so configuration is read
-(and validated) when the server starts.
+Run migrations with ``python -m app.migrate``, then start the server with
+``uvicorn app.main:create_app --factory`` so configuration is read (and
+validated) at start-up.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import secrets
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
 
 from . import policy
 from .config import Settings
 from .db import build_engine, build_sessionmaker
+from .migrate import upgrade as run_migrations
 from .models import (
     ANALYSABLE_STATUSES,
     DECIDABLE_STATUSES,
     AuditEvent,
-    Base,
     CaseStatus,
     FinancialCase,
     Role,
     User,
+    UserAuditEvent,
 )
-from .schemas import CreateCase, Decision, Login, Register, UserUpdate
+from .schemas import (
+    Analyse,
+    ChangePassword,
+    CreateCase,
+    CreateUser,
+    Decision,
+    Login,
+    Register,
+    ResetPassword,
+    UserUpdate,
+)
 from .security import LoginRateLimiter, decode_token, hash_password, issue_token, verify_password
 
 logger = logging.getLogger("finops")
@@ -49,15 +63,33 @@ DEMO_USERS = [
 ]
 REFERENCE_PREFIX = {"payment_dispute": "DIS", "beneficiary_change": "BEN", "motor_claim": "CLM"}
 ALL_ROLES = tuple(r.value for r in Role)
+PII_READERS = ("approver", "compliance", "admin")
+# Audit events whose actor took part in preparing a case and so may not decide it.
+PARTICIPATION_EVENTS = ("case_created", "policy_evaluated", "case_escalated")
+PASSWORD_CHANGE_PATHS = {"/auth/me", "/auth/change-password"}
+
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
+# Runs of 6+ digits, optionally separated by spaces, dots or dashes: phone, ID, card and account numbers.
+LONG_NUMBER_RE = re.compile(r"\d(?:[ .\-]?\d){5,}")
 
 
 # ---------------------------------------------------------------- helpers
 
 
 def mask(value: str, visible: int = 4) -> str:
-    if len(value) <= visible:
-        return "•" * len(value)
-    return "•" * (len(value) - visible) + value[-visible:]
+    """Keep at most `visible` trailing characters, and never more than a third of the value."""
+    keep = min(visible, len(value) // 3)
+    return "•" * (len(value) - keep) + (value[-keep:] if keep else "")
+
+
+def redact_text(text_value: str) -> str:
+    """Mask emails and long digit runs in free text such as the case description."""
+
+    def _number(match: re.Match) -> str:
+        digits = re.sub(r"\D", "", match.group())
+        return "•" * (len(digits) - 3) + digits[-3:]
+
+    return LONG_NUMBER_RE.sub(_number, EMAIL_RE.sub("[email]", text_value))
 
 
 def serialize_case(c: FinancialCase) -> dict:
@@ -71,24 +103,36 @@ def serialize_case(c: FinancialCase) -> dict:
         "transaction_id": mask(c.transaction_id) if c.transaction_id else None,
         "amount": float(c.amount),
         "currency": c.currency,
-        "description": c.description,
+        "description": redact_text(c.description),
         "risk_score": c.risk_score,
         "recommendation": c.recommendation,
         "draft_action": c.draft_action,
         "created_by": c.created_by,
         "analysed_by": c.analysed_by,
         "decided_by": c.decided_by,
+        "version": c.version,
         "created_at": c.created_at,
         "updated_at": c.updated_at,
     }
 
 
 def serialize_user(u: User) -> dict:
-    return {"id": u.id, "name": u.name, "email": u.email, "role": u.role, "is_active": u.is_active}
+    return {
+        "id": u.id,
+        "name": u.name,
+        "email": u.email,
+        "role": u.role,
+        "is_active": u.is_active,
+        "must_change_password": u.must_change_password,
+    }
 
 
 def audit(db: Session, case_id: int, actor: str, kind: str, detail: str) -> None:
     db.add(AuditEvent(case_id=case_id, actor=actor, event_type=kind, detail=detail))
+
+
+def user_audit(db: Session, actor: str, target: str, kind: str, detail: str) -> None:
+    db.add(UserAuditEvent(actor=actor, target_email=target, event_type=kind, detail=detail))
 
 
 def client_ip(request: Request) -> str:
@@ -171,7 +215,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     role=Role.admin.value,
                 )
             )
-            logger.info("Bootstrap admin %s created", settings.bootstrap_admin_email)
+            user_audit(db, "system", settings.bootstrap_admin_email, "user_created", "Bootstrap admin")
         if settings.seed_demo_data:
             for name, email, role in DEMO_USERS:
                 if not db.scalar(select(User.id).where(User.email == email)):
@@ -189,17 +233,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 db.flush()
                 for c in samples:
                     audit(db, c.id, "system", "case_created", "Case seeded for demonstration")
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # Another worker seeded the same rows at the same moment.
+            db.rollback()
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        Base.metadata.create_all(engine)
+        if settings.auto_migrate:
+            run_migrations(engine)
         with SessionLocal() as db:
             seed(db)
         yield
         engine.dispose()
 
-    app = FastAPI(title="Financial Case Operations API", version="1.1.0", lifespan=lifespan)
+    docs = settings.enable_docs
+    app = FastAPI(
+        title="Financial Case Operations API",
+        version="1.2.0",
+        lifespan=lifespan,
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
+    )
     app.state.settings = settings
     app.state.engine = engine
     app.state.session_factory = SessionLocal
@@ -218,16 +275,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with SessionLocal() as db:
             yield db
 
-    def current_user(
+    def authenticated_user(
         credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
         db: Session = Depends(db_session),
     ) -> User:
         if not credentials:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Authentication required")
-        user_id = decode_token(credentials.credentials, settings.jwt_secret)
-        user = db.get(User, user_id) if user_id is not None else None
-        if not user or not user.is_active:
+        decoded = decode_token(credentials.credentials, settings.jwt_secret)
+        user = db.get(User, decoded[0]) if decoded else None
+        if not user or not user.is_active or decoded[1] != user.token_version:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired session")
+        return user
+
+    def current_user(request: Request, user: User = Depends(authenticated_user)) -> User:
+        if user.must_change_password and request.url.path not in PASSWORD_CHANGE_PATHS:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Password change required")
         return user
 
     def role_required(*roles: str) -> Callable[..., User]:
@@ -244,6 +306,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Case not found")
         return c
 
+    def check_version(c: FinancialCase, expected: int | None) -> None:
+        if expected is not None and expected != c.version:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Case was changed by someone else. Reload and try again.")
+
     def commit_or_conflict(db: Session) -> None:
         try:
             db.commit()
@@ -253,12 +319,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status.HTTP_409_CONFLICT, "Case was changed by someone else. Reload and try again."
             ) from None
 
+    def participants(db: Session, c: FinancialCase) -> set[str]:
+        """Everyone who created, analysed or escalated the case, from the append-only audit trail."""
+        actors = set(
+            db.scalars(
+                select(AuditEvent.actor).where(
+                    AuditEvent.case_id == c.id, AuditEvent.event_type.in_(PARTICIPATION_EVENTS)
+                )
+            )
+        )
+        return actors | {a for a in (c.created_by, c.analysed_by) if a}
+
     def token_response(user: User) -> dict:
         return {
-            "access_token": issue_token(user.id, user.email, user.role, settings.jwt_secret, settings.token_ttl_hours),
+            "access_token": issue_token(
+                user.id, user.email, user.role, user.token_version, settings.jwt_secret, settings.token_ttl_hours
+            ),
             "token_type": "bearer",
-            "user": {"name": user.name, "email": user.email, "role": user.role},
+            "user": me_payload(user),
         }
+
+    def me_payload(user: User) -> dict:
+        return {
+            "name": user.name,
+            "email": user.email,
+            "role": user.role,
+            "must_change_password": user.must_change_password,
+        }
+
+    def active_admins(db: Session) -> int:
+        return db.scalar(
+            select(func.count()).select_from(User).where(User.role == Role.admin.value, User.is_active.is_(True))
+        )
 
     # ------------------------------------------------------------- routes
     @app.get("/health")
@@ -279,8 +371,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def register(payload: Register, db: Session = Depends(db_session)) -> dict:
         if not settings.allow_registration:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Self-registration is disabled. Ask an administrator.")
-        if db.scalar(select(User.id).where(User.email == payload.email)):
-            raise HTTPException(status.HTTP_409_CONFLICT, "Email is already registered")
         user = User(
             name=payload.name,
             email=payload.email,
@@ -288,40 +378,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             role=Role.operations.value,
         )
         db.add(user)
-        db.commit()
+        user_audit(db, payload.email, payload.email, "user_registered", "Self-registration as operations")
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(status.HTTP_409_CONFLICT, "Email is already registered") from None
         return token_response(user)
 
     @app.post("/auth/login")
     def login(payload: Login, request: Request, db: Session = Depends(db_session)) -> dict:
         ip, email = client_ip(request), payload.email
-        wait = limiter.retry_after(ip, email)
+        wait = limiter.acquire(ip, email)
         if wait:
             raise HTTPException(
                 status.HTTP_429_TOO_MANY_REQUESTS,
-                "Too many failed sign-in attempts. Try again later.",
+                "Too many sign-in attempts. Try again later.",
                 headers={"Retry-After": str(wait)},
             )
         user = db.scalar(select(User).where(User.email == email))
         valid = verify_password(payload.password, user.password_hash if user else dummy_hash)
-        if not user or not valid:
-            limiter.record_failure(ip, email)
+        # A disabled account answers exactly like a wrong password, so it reveals nothing.
+        if not user or not valid or not user.is_active:
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid email or password")
-        if not user.is_active:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "This account is disabled")
-        limiter.reset(ip, email)
+        limiter.succeeded(ip, email)
         if not user.password_hash.startswith(f"pbkdf2_sha256${settings.password_hash_iterations}$"):
-            # Upgrade hashes created with the original 120k-iteration format.
+            # Upgrade hashes created with an older iteration count.
             user.password_hash = hash_password(payload.password, settings.password_hash_iterations)
             db.commit()
         return token_response(user)
 
     @app.get("/auth/me")
     def me(user: User = Depends(current_user)) -> dict:
-        return {"name": user.name, "email": user.email, "role": user.role}
+        return me_payload(user)
+
+    @app.post("/auth/change-password")
+    def change_password(
+        payload: ChangePassword, user: User = Depends(current_user), db: Session = Depends(db_session)
+    ) -> dict:
+        if not verify_password(payload.current_password, user.password_hash):
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Current password is incorrect")
+        if payload.new_password == payload.current_password:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Choose a password you have not used here")
+        user.password_hash = hash_password(payload.new_password, settings.password_hash_iterations)
+        user.must_change_password = False
+        user.token_version += 1  # signs out every other session
+        user_audit(db, user.email, user.email, "password_changed", "Changed own password")
+        db.commit()
+        return token_response(user)
 
     @app.get("/cases")
     def list_cases(
-        status_filter: CaseStatus | None = Query(default=None, alias="status"),
+        status_filter: list[CaseStatus] | None = Query(default=None, alias="status"),
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
         _: User = Depends(current_user),
@@ -329,12 +437,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> list[dict]:
         query = select(FinancialCase).order_by(FinancialCase.updated_at.desc(), FinancialCase.id.desc())
         if status_filter:
-            query = query.where(FinancialCase.status == status_filter.value)
+            query = query.where(FinancialCase.status.in_([s.value for s in status_filter]))
         return [serialize_case(c) for c in db.scalars(query.limit(limit).offset(offset)).all()]
 
     @app.get("/cases/{case_id}")
     def read_case(case_id: int, _: User = Depends(current_user), db: Session = Depends(db_session)) -> dict:
         return serialize_case(get_case(db, case_id))
+
+    @app.get("/cases/{case_id}/pii")
+    def reveal_pii(
+        case_id: int, user: User = Depends(role_required(*PII_READERS)), db: Session = Depends(db_session)
+    ) -> dict:
+        c = get_case(db, case_id)
+        audit(db, c.id, user.email, "pii_revealed", "Unmasked customer data viewed")
+        db.commit()
+        return {
+            "customer_name": c.customer_name,
+            "customer_ref": c.customer_ref,
+            "transaction_id": c.transaction_id,
+            "description": c.description,
+        }
 
     @app.post("/cases", status_code=status.HTTP_201_CREATED)
     def create_case(
@@ -348,8 +470,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         c = FinancialCase(reference=f"TMP-{secrets.token_hex(8)}", created_by=user.email, **data)
         db.add(c)
         db.flush()
-        year = datetime.now(UTC).year
-        c.reference = f"{REFERENCE_PREFIX[c.case_type]}-{year}-{c.id:06d}"
+        c.reference = f"{REFERENCE_PREFIX[c.case_type]}-{datetime.now(UTC).year}-{c.id:06d}"
         audit(db, c.id, user.email, "case_created", "Case created; customer data masked in UI")
         db.commit()
         return serialize_case(c)
@@ -357,10 +478,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/cases/{case_id}/analyse")
     def analyse(
         case_id: int,
+        payload: Analyse | None = Body(default=None),
         user: User = Depends(role_required("operations", "analyst", "admin")),
         db: Session = Depends(db_session),
     ) -> dict:
         c = get_case(db, case_id)
+        check_version(c, payload.version if payload else None)
         if c.status not in ANALYSABLE_STATUSES:
             raise HTTPException(status.HTTP_409_CONFLICT, "Decided cases cannot be re-analysed")
         result = policy.evaluate(c.case_type, c.amount, c.currency, c.transaction_id)
@@ -387,18 +510,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db: Session = Depends(db_session),
     ) -> dict:
         c = get_case(db, case_id)
+        check_version(c, payload.version)
         if c.status not in DECIDABLE_STATUSES:
             raise HTTPException(status.HTTP_409_CONFLICT, "Only reviewed or escalated cases can be decided")
         if payload.decision == c.status:
             raise HTTPException(status.HTTP_409_CONFLICT, f"Case is already {c.status}")
-        if user.email in {c.created_by, c.analysed_by}:
+        if c.status == CaseStatus.escalated.value and user.role != Role.admin.value:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Escalated cases need a decision from an admin")
+        if user.email in participants(db, c):
             raise HTTPException(
                 status.HTTP_403_FORBIDDEN,
-                "Segregation of duties: the person who created or analysed a case cannot decide it",
+                "Segregation of duties: people who created, analysed or escalated a case cannot decide it",
             )
         c.status = payload.decision
         c.decided_by = user.email
-        audit(db, c.id, user.email, "human_decision", f"{payload.decision}: {payload.note or 'No note'}")
+        kind = "case_escalated" if payload.decision == CaseStatus.escalated.value else "human_decision"
+        audit(db, c.id, user.email, kind, f"{payload.decision}: {payload.note or 'No note'}")
         commit_or_conflict(db)
         return serialize_case(c)
 
@@ -419,9 +546,70 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for e in events
         ]
 
+    # ---------------------------------------------------------------- users
     @app.get("/users")
     def list_users(_: User = Depends(role_required("admin")), db: Session = Depends(db_session)) -> list[dict]:
         return [serialize_user(u) for u in db.scalars(select(User).order_by(User.id)).all()]
+
+    @app.get("/users/audit")
+    def users_audit(
+        limit: int = Query(default=200, ge=1, le=1000),
+        _: User = Depends(role_required("admin", "compliance")),
+        db: Session = Depends(db_session),
+    ) -> list[dict]:
+        events = db.scalars(
+            select(UserAuditEvent).order_by(UserAuditEvent.created_at.desc(), UserAuditEvent.id.desc()).limit(limit)
+        ).all()
+        return [
+            {
+                "id": e.id,
+                "actor": e.actor,
+                "target_email": e.target_email,
+                "event_type": e.event_type,
+                "detail": e.detail,
+                "created_at": e.created_at,
+            }
+            for e in events
+        ]
+
+    @app.post("/users", status_code=status.HTTP_201_CREATED)
+    def create_user(
+        payload: CreateUser, admin: User = Depends(role_required("admin")), db: Session = Depends(db_session)
+    ) -> dict:
+        user = User(
+            name=payload.name,
+            email=payload.email,
+            password_hash=hash_password(payload.password, settings.password_hash_iterations),
+            role=payload.role.value,
+            must_change_password=True,
+        )
+        db.add(user)
+        user_audit(db, admin.email, payload.email, "user_created", f"Created with role {payload.role.value}")
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(status.HTTP_409_CONFLICT, "Email is already registered") from None
+        return serialize_user(user)
+
+    @app.post("/users/{user_id}/reset-password")
+    def reset_password(
+        user_id: int,
+        payload: ResetPassword,
+        admin: User = Depends(role_required("admin")),
+        db: Session = Depends(db_session),
+    ) -> dict:
+        target = db.get(User, user_id)
+        if not target:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+        if target.id == admin.id:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "Use change-password for your own account")
+        target.password_hash = hash_password(payload.password, settings.password_hash_iterations)
+        target.must_change_password = True
+        target.token_version += 1
+        user_audit(db, admin.email, target.email, "password_reset", "Temporary password set by admin")
+        db.commit()
+        return serialize_user(target)
 
     @app.patch("/users/{user_id}")
     def update_user(
@@ -433,19 +621,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         target = db.get(User, user_id)
         if not target:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
-        removes_own_admin = (payload.role is not None and payload.role.value != Role.admin.value) or (
-            payload.is_active is False
+        new_role = payload.role.value if payload.role is not None else target.role
+        new_active = payload.is_active if payload.is_active is not None else target.is_active
+        loses_admin = (
+            target.role == Role.admin.value and target.is_active and (new_role != Role.admin.value or not new_active)
         )
-        if target.id == admin.id and removes_own_admin:
+        if loses_admin and target.id == admin.id:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "You cannot remove your own admin access")
-        if payload.role is not None:
-            target.role = payload.role.value
-        if payload.is_active is not None:
-            target.is_active = payload.is_active
+        if loses_admin and active_admins(db) <= 1:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "At least one active admin must remain")
+        if new_role != target.role:
+            user_audit(db, admin.email, target.email, "role_changed", f"{target.role} -> {new_role}")
+            target.role = new_role
+        if new_active != target.is_active:
+            user_audit(db, admin.email, target.email, "user_activated" if new_active else "user_deactivated", "")
+            target.is_active = new_active
+            target.token_version += 1
         db.commit()
-        logger.info(
-            "User %s updated by %s: role=%s active=%s", target.email, admin.email, target.role, target.is_active
-        )
         return serialize_user(target)
 
     return app

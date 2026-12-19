@@ -4,7 +4,7 @@ import hashlib
 import secrets
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from datetime import UTC, datetime, timedelta
 
 import jwt
@@ -35,54 +35,101 @@ def verify_password(password: str, stored: str) -> bool:
     return secrets.compare_digest(candidate, digest)
 
 
-def issue_token(user_id: int, email: str, role: str, secret: str, ttl_hours: int) -> str:
+def issue_token(user_id: int, email: str, role: str, token_version: int, secret: str, ttl_hours: int) -> str:
     now = datetime.now(UTC)
-    payload = {"sub": str(user_id), "email": email, "role": role, "iat": now, "exp": now + timedelta(hours=ttl_hours)}
+    payload = {
+        "sub": str(user_id),
+        "email": email,
+        "role": role,
+        "tv": token_version,
+        "iat": now,
+        "exp": now + timedelta(hours=ttl_hours),
+    }
     return jwt.encode(payload, secret, algorithm=ALGORITHM)
 
 
-def decode_token(token: str, secret: str) -> int | None:
+def decode_token(token: str, secret: str) -> tuple[int, int] | None:
+    """Return (user id, token version), or None for an invalid or expired token."""
     try:
         payload = jwt.decode(token, secret, algorithms=[ALGORITHM], options={"require": ["exp", "sub"]})
-        return int(payload["sub"])
+        return int(payload["sub"]), int(payload.get("tv", 0))
     except (jwt.PyJWTError, KeyError, ValueError, TypeError):
         return None
 
 
 class LoginRateLimiter:
-    """Counts failed logins per (client IP, email) in a sliding window.
+    """Limits sign-in attempts in a sliding window, before any password hashing happens.
 
-    In-memory, so it protects a single API process. Run one worker, or move
-    the counters to Redis, before scaling out horizontally.
+    Three counters are kept: per (client IP, email), per email across all IPs and per IP
+    across all emails, so neither parallel requests nor password spraying get around it.
+    An attempt is reserved atomically *before* the password check and released again
+    when the sign-in succeeds.
+
+    In-memory, so it protects a single API process. Run one worker, or move the
+    counters to Redis, before scaling out.
     """
 
-    def __init__(self, max_attempts: int, window_seconds: int) -> None:
-        self.max_attempts = max_attempts
+    def __init__(
+        self,
+        max_attempts: int,
+        window_seconds: int,
+        per_email_factor: int = 4,
+        per_ip_factor: int = 10,
+        max_keys: int = 50_000,
+    ) -> None:
         self.window_seconds = window_seconds
-        self._failures: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+        self.limits = {
+            "pair": max_attempts,
+            "email": max_attempts * per_email_factor,
+            "ip": max_attempts * per_ip_factor,
+        }
+        self.max_keys = max_keys
+        self._buckets: dict[tuple[str, ...], deque[float]] = {}
         self._lock = threading.Lock()
 
-    def _prune(self, key: tuple[str, str], now: float) -> deque[float]:
-        bucket = self._failures[key]
+    @staticmethod
+    def _keys(ip: str, email: str) -> dict[str, tuple[str, ...]]:
+        return {"pair": ("pair", ip, email), "email": ("email", email), "ip": ("ip", ip)}
+
+    def _bucket(self, key: tuple[str, ...], now: float) -> deque[float]:
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            bucket = self._buckets[key] = deque()
         while bucket and now - bucket[0] > self.window_seconds:
             bucket.popleft()
-        if not bucket:
-            self._failures.pop(key, None)
         return bucket
 
-    def retry_after(self, ip: str, email: str) -> int:
-        """Seconds until the next attempt is allowed, or 0 when not blocked."""
-        key, now = (ip, email), time.monotonic()
-        with self._lock:
-            bucket = self._prune(key, now)
-            if len(bucket) < self.max_attempts:
-                return 0
-            return max(1, int(self.window_seconds - (now - bucket[0])) + 1)
+    def _evict(self, now: float) -> None:
+        if len(self._buckets) <= self.max_keys:
+            return
+        for key in [k for k, b in self._buckets.items() if not b or now - b[-1] > self.window_seconds]:
+            del self._buckets[key]
+        while len(self._buckets) > self.max_keys:
+            # Dicts keep insertion order: drop the oldest keys first.
+            del self._buckets[next(iter(self._buckets))]
 
-    def record_failure(self, ip: str, email: str) -> None:
+    def acquire(self, ip: str, email: str) -> int:
+        """Reserve one attempt. Returns 0 when allowed, otherwise seconds to wait."""
+        now = time.monotonic()
         with self._lock:
-            self._failures[(ip, email)].append(time.monotonic())
+            self._evict(now)
+            buckets = {kind: self._bucket(key, now) for kind, key in self._keys(ip, email).items()}
+            wait = 0
+            for kind, bucket in buckets.items():
+                if len(bucket) >= self.limits[kind]:
+                    wait = max(wait, int(self.window_seconds - (now - bucket[0])) + 1)
+            if wait:
+                return wait
+            for bucket in buckets.values():
+                bucket.append(now)
+            return 0
 
-    def reset(self, ip: str, email: str) -> None:
+    def succeeded(self, ip: str, email: str) -> None:
+        """Forget this pair's failures and give back the attempt reserved for this sign-in."""
         with self._lock:
-            self._failures.pop((ip, email), None)
+            keys = self._keys(ip, email)
+            self._buckets.pop(keys["pair"], None)
+            for kind in ("email", "ip"):
+                bucket = self._buckets.get(keys[kind])
+                if bucket:
+                    bucket.pop()

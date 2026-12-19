@@ -8,10 +8,10 @@ public demo accounts and does not allow self-registration unless asked to.
 from __future__ import annotations
 
 import os
+import secrets
 from dataclasses import dataclass
 
-DEV_ENVIRONMENTS = {"development", "dev", "local", "test"}
-DEV_JWT_SECRET = "dev-only-insecure-secret-change-me-0123456789"
+DEV_ENVIRONMENTS = {"development", "dev", "local"}
 MIN_SECRET_LENGTH = 32
 
 
@@ -52,6 +52,8 @@ class Settings:
     login_max_attempts: int = 5
     login_window_seconds: int = 900
     password_hash_iterations: int = 600_000
+    auto_migrate: bool = False
+    enable_docs: bool = False
 
     @property
     def is_production(self) -> bool:
@@ -66,8 +68,9 @@ class Settings:
         if not jwt_secret:
             if not is_dev:
                 raise ConfigError("JWT_SECRET is required when ENVIRONMENT is not development")
-            jwt_secret = DEV_JWT_SECRET
-        if not is_dev and (len(jwt_secret) < MIN_SECRET_LENGTH or jwt_secret == DEV_JWT_SECRET):
+            # Random per process: sessions end on restart, but no shared secret lives in the repo.
+            jwt_secret = secrets.token_urlsafe(48)
+        if not is_dev and len(jwt_secret) < MIN_SECRET_LENGTH:
             raise ConfigError(f"JWT_SECRET must be a random string of at least {MIN_SECRET_LENGTH} characters")
 
         seed_demo = _bool(os.getenv("SEED_DEMO_DATA"), default=is_dev)
@@ -102,4 +105,6 @@ class Settings:
             login_max_attempts=_int("LOGIN_MAX_ATTEMPTS", 5),
             login_window_seconds=_int("LOGIN_WINDOW_SECONDS", 900),
             password_hash_iterations=_int("PASSWORD_HASH_ITERATIONS", 600_000, minimum=1_000),
+            auto_migrate=_bool(os.getenv("AUTO_MIGRATE"), default=is_dev),
+            enable_docs=_bool(os.getenv("ENABLE_DOCS"), default=is_dev),
         )

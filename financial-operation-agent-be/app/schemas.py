@@ -3,7 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .models import CaseType, Role
 
@@ -28,10 +28,22 @@ class CreateCase(_Strict):
     def empty_to_none(cls, value: str | None) -> str | None:
         return value or None
 
+    @model_validator(mode="after")
+    def whole_dong(self) -> CreateCase:
+        if self.currency == "VND" and self.amount != self.amount.to_integral_value():
+            raise ValueError("VND amounts must be whole numbers")
+        return self
+
 
 class Decision(_Strict):
     decision: Literal["approved", "rejected", "escalated", "closed"]
     note: str = Field(default="", max_length=1000)
+    # The case version the person was looking at; a newer version means someone else acted first.
+    version: int = Field(ge=1)
+
+
+class Analyse(_Strict):
+    version: int | None = Field(default=None, ge=1)
 
 
 class _Credentials(BaseModel):
@@ -63,3 +75,22 @@ class Login(_Credentials):
 class UserUpdate(_Strict):
     role: Role | None = None
     is_active: bool | None = None
+
+
+class ChangePassword(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_password: str = Field(max_length=128)
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+class CreateUser(_Credentials):
+    name: str = Field(min_length=2, max_length=120)
+    email: str = Field(max_length=160, pattern=EMAIL_PATTERN)
+    role: Role
+    # Temporary password; the user must change it at first sign-in.
+    password: str = Field(min_length=10, max_length=128)
+
+
+class ResetPassword(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(min_length=10, max_length=128)

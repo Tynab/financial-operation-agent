@@ -26,7 +26,8 @@ services:
       db:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      # Bound to this machine only. Behind a reverse proxy, drop this and set FORWARDED_ALLOW_IPS.
+      - "127.0.0.1:8000:8000"
 
   web:
     build:
@@ -37,7 +38,7 @@ services:
       api:
         condition: service_healthy
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
 
 volumes:
   db-data:

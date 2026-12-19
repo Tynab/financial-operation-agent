@@ -4,7 +4,7 @@ const TOKEN_KEY = "finops_token";
 const USER_KEY = "finops_user";
 
 export type Role = "operations" | "analyst" | "approver" | "compliance" | "admin";
-export type SessionUser = { name: string; email: string; role: Role };
+export type SessionUser = { name: string; email: string; role: Role; must_change_password?: boolean };
 
 export type Case = {
   id: number;
@@ -23,11 +23,32 @@ export type Case = {
   created_by?: string | null;
   analysed_by?: string | null;
   decided_by?: string | null;
+  version: number;
   created_at: string;
 };
 
+export type CasePii = { customer_name: string; customer_ref: string; transaction_id: string | null; description: string };
+
 export type AuditEvent = { id: number; event_type: string; actor: string; detail: string; created_at: string };
-export type ManagedUser = { id: number; name: string; email: string; role: Role; is_active: boolean };
+export type ManagedUser = {
+  id: number;
+  name: string;
+  email: string;
+  role: Role;
+  is_active: boolean;
+  must_change_password: boolean;
+};
+export type UserAuditEvent = {
+  id: number;
+  actor: string;
+  target_email: string;
+  event_type: string;
+  detail: string;
+  created_at: string;
+};
+
+/** Fired on this tab whenever the stored session changes (the "storage" event only reaches other tabs). */
+export const SESSION_EVENT = "finops-session";
 
 export class ApiError extends Error {
   constructor(public status: number, message: string) {
@@ -49,9 +70,10 @@ export function getUser(): SessionUser | null {
   }
 }
 
-export function saveSession(token: string, user: SessionUser) {
-  localStorage.setItem(TOKEN_KEY, token);
+export function saveSession(token: string | null, user: SessionUser) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
   localStorage.setItem(USER_KEY, JSON.stringify(user));
+  window.dispatchEvent(new Event(SESSION_EVENT));
 }
 
 export function logout() {
